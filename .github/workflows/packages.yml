@@ -1,0 +1,40 @@
+name: Build and test packages
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run --locked --python 3.13 python -m pytest -q
+      - run: uv run --locked --python 3.13 python packaging/build.py
+      - run: cd dist && sha256sum --check *.sha256
+      - name: Install and launch on Debian 13
+        run: |
+          docker run --rm -v "$PWD:/src:ro" debian:13-slim sh -ec '
+            apt-get update
+            apt-get install -y --no-install-recommends /src/dist/*.deb
+            python3 /src/packaging/smoke.py /usr/bin/musicdup
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: musicdup-packages
+          path: dist/
+  windows:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: musicdup-packages
+          path: dist
+      - name: Launch the portable build
+        shell: pwsh
+        run: |
+          Expand-Archive -Path dist/*.zip -DestinationPath "$env:RUNNER_TEMP/Portable Music"
+          $folder = "$env:RUNNER_TEMP/Portable Music/Musicdup"
+          & "$folder/runtime/python.exe" -I -B packaging/smoke.py "$folder/Musicdup.cmd"

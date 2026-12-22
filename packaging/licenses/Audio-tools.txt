@@ -1,0 +1,12 @@
+Musicdup ships the following standalone programs unchanged in the Windows ZIP.
+
+FFmpeg 9.0.2, GPLv3 build, extracted from imageio-ffmpeg 0.8.2
+https://pypi.org/project/imageio-ffmpeg/0.8.2/
+https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
+https://github.com/imageio/imageio-ffmpeg
+See GPLv3.txt. Run ffmpeg.exe -buildconf for the configuration.
+
+Chromaprint fpcalc 1.6.2, upstream Windows x86_64 release
+https://github.com/acoustid/chromaprint/releases/tag/v1.6.2
+https://github.com/acoustid/chromaprint/tree/v1.6.2
+See Chromaprint.txt and LGPLv2.1.txt.

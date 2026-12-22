@@ -1,0 +1,11 @@
+[project]
+name = "musicdup"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["fastapi>=0.115", "uvicorn>=0.30", "mutagen>=1.47", "pillow>=11"]
+
+[dependency-groups]
+dev = ["pytest", "httpx", "ruff"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

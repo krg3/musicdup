@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Musicdup · Library review</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f6f1;color:#222e29;font:14px/1.5 system-ui,sans-serif}
+header,nav,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{padding:18px 3%;background:#16372f;color:white}strong{font-size:21px;letter-spacing:-1px}header span{opacity:.8;overflow-wrap:anywhere}header button{background:#c4f47a;border:none}nav{padding:20px 3%;border-bottom:1px solid #ddd;background:white;gap:26px}nav b{font-size:18px}
+button,input,select{font:inherit;padding:9px 12px;border:1px solid #ccd4ca;border-radius:8px;color:inherit;background:white}button{cursor:pointer;font-weight:550;color:#20493a}button:hover{border-color:#26845d;background:#edf7e9}button:disabled{opacity:.45;cursor:default}
+main{display:grid;grid-template-columns:260px minmax(0,1fr) 230px;gap:22px;padding:24px 3%}aside button,aside input,aside select{width:100%;margin-bottom:8px}.group{text-align:left;padding:14px}.selected{background:#eaf5df;border-color:#40815e;box-shadow:inset 3px 0 #40815e}h1,h2,p{margin:0 0 12px}h1{font-size:26px;letter-spacing:-.8px}h2{font-size:12px;text-transform:uppercase;letter-spacing:1px;color:#526659}small{color:#63726b;font-weight:400;font-size:12px}section,article,aside{min-width:0;overflow-wrap:anywhere}#cards{display:flex;gap:12px;overflow:auto;padding-bottom:12px}article{background:white;border-radius:12px;border:1px solid #ddd;flex:1 0 285px;padding:16px}article.selected{background:white}article button{width:100%;margin-bottom:14px}.row{justify-content:space-between;flex-wrap:nowrap}.track{border-top:1px solid #eee;padding:9px 0}.track div{min-width:0}.track b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}em{font:600 11px system-ui;background:#f7ebcf;padding:4px 7px;border-radius:5px;color:#735514}.High{background:#d9efcf;color:#22572b}.primary{background:#206447;color:white}.primary:hover{background:#184e38}hr{border:0;border-top:1px solid #ddd;margin:18px 0}#notice{background:#fff0ce;text-align:center}#notice:not(:empty){padding:14px}dialog{border:1px solid #ddd;border-radius:12px;width:min(540px,90vw);overflow-wrap:anywhere}dialog::backdrop{background:#162e2866}#list{max-height:70vh;overflow:auto}.bad{color:#ad3a17}#empty{padding:60px 12px;text-align:center}
+@media(max-width:950px){main{grid-template-columns:210px minmax(0,1fr)}#actions{grid-column:2}}@media(max-width:640px){main{display:block}#list{max-height:200px}section{margin:20px 0}nav{gap:10px}}
+</style></head>
+<body><header><strong>▥ &nbsp;Musicdup</strong><span id="root"></span><button style="margin-left:auto" onclick="run('scan')">Scan library</button></header>
+<div id="notice" role="status"></div><nav id="stats"></nav>
+<main><aside><h2>Duplicate groups</h2><input id="search" placeholder="Search artist or album" oninput="listing()"><select id="filter" onchange="listing()"><option value="">All matches</option><option>High</option><option>Review</option><option>Incomplete</option></select><div id="list"></div></aside>
+<section id="comparison"></section><aside id="actions"></aside></main>
+<dialog id="history"><button style="float:right" onclick="$('history').close()">Close</button><h1>Quarantine</h1><div id="moves"></div></dialog>
+<script>
+const $=id=>document.getElementById(id), esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
+const size=n=>n<1048576?Math.round(n/1024)+' KiB':n>=1073741824?(n/1073741824).toFixed(2)+' GiB':(n/1048576).toFixed(1)+' MiB',time=n=>Math.floor(Math.round(n)/60)+':'+String(Math.round(n)%60).padStart(2,'0')
+let data,current,keep=0,selected=''
+async function api(url,method='GET'){
+ const r=await fetch(url,{method,headers:{'X-Musicdup':'1'}})
+ if(!r.ok)throw Error('Library changed or busy. Reload to refresh.')
+ return r.json()
+}
+function error(e){$('notice').textContent=e.message}
+async function run(action,key=selected,index=keep){
+ $('history').close()
+
+ try{await api('/action?'+new URLSearchParams({action,key,index}),'POST');poll()}catch(e){error(e)}
+}
+async function poll(){
+ try{
+ const d=await api('/status')
+ $('notice').textContent=d.error||d.progress||''
+ document.querySelector('main').inert=d.busy
+ document.querySelector('nav').inert=d.busy
+ document.querySelector('header').inert=d.busy
+ if(d.busy)return setTimeout(poll,600)
+ data=d
+ $('root').textContent=d.root
+ d.groups.sort((a,b)=>b.savings-a.savings)
+ $('stats').innerHTML=`<span><b>${d.stats.tracks.toLocaleString()}</b> tracks</span><span><b>${d.groups.length}</b> group${d.groups.length===1?'':'s'}</span><span><b>${size(d.groups.reduce((s,g)=>s+g.savings,0))}</b> potential savings</span><small>${d.stats.unreadable} unreadable · ${d.stats.excluded} folders excluded</small><button style="margin-left:auto" onclick="$('history').showModal()">Quarantine (${d.history.length})</button>`
+ $('moves').innerHTML=d.history.map(m=>`<p>${esc(m.path)} <button onclick="run('restore','${m.id}')">Restore</button></p>`).join('')||'No albums here.'
+ listing()
+ }catch(e){error(e)}
+}
+function listing(){
+ const groups=data.groups.filter(g=>(g.artist+' '+g.album).toLowerCase().includes($('search').value.toLowerCase())&&(!$('filter').value||g.confidence===$('filter').value))
+ $('list').innerHTML=groups.map(g=>`<button id="g${g.id}" class="group" onclick="show('${g.id}')">${esc(g.album)}<br><small>${esc(g.artist)} · ${g.copies} copies</small><div class="row" style="margin-top:10px"><em class="${g.confidence}">${g.confidence}</em>${size(g.savings)}</div></button>`).join('')
+ show(groups.find(g=>g.id===selected)?.id||groups[0]?.id)
+}
+async function show(id){
+ document.querySelector('.group.selected')?.classList.remove('selected')
+ selected=id||''
+ current=null
+ $('comparison').innerHTML=''
+ controls()
+ if(!id){$('comparison').innerHTML=`<div id="empty"><h1>${data.stats.tracks?'No matching groups':'Scan your music library'}</h1><p>Scanning reads tags and compares album folders. Your files stay in place.</p><button class="primary" onclick="run('scan')">Scan library</button></div>`;return}
+ $('g'+id).classList.add('selected')
+ try{let g=await api('/group/'+id);if(selected!==id)return
+ current=g;keep=0;render()}catch(e){error(e)}
+}
+function render(){
+ const g=current
+ $('comparison').innerHTML=`<h1>${esc(g.album)}</h1><p>${esc(g.artist)} · Ordered titles and durations match at shared positions</p><div id="cards">${g.copies.map((a,i)=>`
+ <article class="${i===keep?'selected':''}"><button onclick="choose(${i})">${i===keep?'✓ Keeping':'Keep this copy'}${i===0?' · Suggested':''}</button>
+ <div class="row"><b>${esc(a.format)}</b>${size(a.size)}</div>
+ <p>${a.count} tracks · ${time(a.seconds)} · ${a.complete?'No gaps detected':'Incomplete'}</p>
+ <p><small>${esc(a.path)}</small></p>
+ <details><summary>Release &amp; extras</summary>${['year','label','catalog','mb','edition','discs'].map(k=>'<div>'+k+' · '+esc(a[k]||'—')+'</div>').join('')}${(a.art/1e6).toFixed(2)} MP artwork · ${a.extras} extras</details>
+ <p class="${a.bad?'bad':''}">${a.bad?a.bad+' errors':a.verified?'Decode verified':'Decode unchecked'}</p>
+ ${a.tracks.map(t=>`<div class="row track" title="${esc(t.file)}"><div><b>${t.error?esc(t.file):t.disc+'.'+t.n+' '+esc(t.title)}</b><small>${t.error?esc(t.error):esc(t.codec)+' · '+t.kbps+' kbps · '+t.rate/1000+' kHz '+(t.bits?t.bits+' bit':'')+' · '+t.tags+' tags'}</small>${t.verified===false?'<div class="bad">Decode failed</div>':''}${t.similarity!=null?'<div>'+t.similarity+'% fingerprint bit agreement</div>':''}</div>${t.sec?time(t.sec):''}</div>`).join('')}</article>`).join('')}</div>`
+ controls()
+}
+function choose(i){let x=$('cards').scrollLeft;keep=i;render();$('cards').scrollLeft=x}
+function controls(){
+ const a=current?.copies[keep]
+ $('actions').innerHTML=(a?`<h2>Review actions</h2>
+ <button class="primary" onclick="move()">Quarantine others</button>
+ <button onclick="if(confirm('Copy missing tracks to the selected folder? Existing files are never overwritten.'))run('merge')" ${current.copies.every(x=>x.count<=a.count)?'disabled':''}>Merge missing tracks</button>
+ <button onclick="run('ignore')">Ignore group</button><button onclick="run('distinct')">Mark distinct releases</button><hr>
+ <h2>Audio checks</h2><button onclick="run('verify')" ${data.ffmpeg?'':'disabled'}>${data.ffmpeg?'Verify with FFmpeg':'FFmpeg unavailable'}</button>
+ <button onclick="run('fingerprint')" ${data.fpcalc&&current.confidence!=='High'?'':'disabled'}>${data.fpcalc?'Compare fingerprints':'fpcalc unavailable'}</button><hr>`:'')+
+ `<h2>Library actions</h2><button onclick="if(confirm('Quarantine all verified, high-confidence, byte-identical copies across the entire library?'))run('auto')">Quarantine exact copies</button>
+ <small>Requires matching release IDs, verified audio and identical folder contents. Quarantine uses disk space until cleared manually.</small><hr>
+ <button onclick="run('reset')" ${data.hidden?'':'disabled'}>Reset decisions (${data.hidden})</button>`
+}
+function move(){
+ const paths=current.copies.filter((_,i)=>i!==keep).map(a=>a.path)
+ if(confirm('Keep '+current.copies[keep].path+'\n\nMove entire folders to quarantine?\n'+paths.join('\n')))run('quarantine')
+}
+poll()
+</script></body></html>
