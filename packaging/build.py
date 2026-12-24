@@ -6,6 +6,7 @@ import io
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -96,6 +97,8 @@ Description: Local music library duplicate album reviewer
 
 
 def uv(*args):
+    if not shutil.which("uv"):
+        sys.exit("uv is required: https://docs.astral.sh/uv/getting-started/installation/")
     subprocess.run(["uv", *args], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
 
 
@@ -113,17 +116,29 @@ AUDIO_TOOLS = {
 }
 
 
+def download(url, out):
+    # Python's OpenSSL often rejects valid certificates on Windows, because
+    # Windows fetches root certificates on demand. curl.exe ships with Windows
+    # and uses the system TLS stack. Downloads are checksummed either way.
+    if os.name == "nt" and (curl := shutil.which("curl.exe")):
+        result = subprocess.run(
+            [curl, "-fsSL", "--retry", "3", url], stdout=out, check=False
+        )
+        if result.returncode:
+            sys.exit(f"Download failed: {url}")
+        return
+    with urllib.request.urlopen(url, timeout=120) as response:
+        shutil.copyfileobj(response, out)
+
+
 def bundle_audio(cache, dest):
     cache.mkdir(parents=True, exist_ok=True)
     dest.mkdir()
     for name, (url, expected, member) in AUDIO_TOOLS.items():
         package = cache / url.rsplit("/", 1)[1]
         if not package.exists():
-            with (
-                urllib.request.urlopen(url, timeout=120) as response,
-                tempfile.TemporaryFile() as temp,
-            ):
-                shutil.copyfileobj(response, temp)
+            with tempfile.TemporaryFile() as temp:
+                download(url, temp)
                 temp.seek(0)
                 if hashlib.file_digest(temp, "sha256").hexdigest() != expected:
                     raise ValueError(f"Invalid download checksum for {name}")
