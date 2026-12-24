@@ -46,6 +46,24 @@ def scan(lib):
     return next(iter(lib.results))
 
 
+def test_state_inside_library(tmp_path):
+    root = tmp_path / "music"
+    album(root / "a")
+    shutil.copytree(root / "a", root / "b")
+    album(root / "$RECYCLE.BIN" / "old")
+    with pytest.raises(ValueError):
+        Library(root, root / "a" / "state", 2)
+    lib = Library(root, root / ".musicdup", 2)
+    key = scan(lib)
+    lib.act(key, "quarantine", 1)
+    lib.scan()
+    lib.refresh()
+    assert not lib.results
+    assert len(list(lib.db.execute("SELECT path FROM albums"))) == 1
+    lib.act(lib.history[0]["id"], "restore")
+    assert (root / "a").exists() and (root / "b").exists()
+
+
 def test_candidates(lib):
     album(lib.root / "short", 2)
     album(lib.root / "remix", title="Animals (2018 Remix)")
@@ -117,6 +135,14 @@ def test_api(lib):
     assert (
         client.get("/group/" + state["groups"][0]["id"]).json()["confidence"] == "High"
     )
+
+
+def test_allowed_hosts(lib):
+    local = TestClient(create_app(lib), base_url="http://192.168.1.20")
+    assert local.get("/").status_code == 400
+    lan = TestClient(create_app(lib, ["192.168.1.20"]), base_url="http://192.168.1.20")
+    assert lan.get("/").status_code == 200
+    assert lan.get("/", headers={"Host": "evil.example"}).status_code == 400
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires FFmpeg")

@@ -36,9 +36,11 @@ uv sync --locked
 uv run python -m musicdup "/Volumes/Music/Library" --workers 4
 ```
 
-Open [Musicdup](http://127.0.0.1:8765) and select **Scan library**. Use **Scan library** again after changing files. File size and modification time determine which tracks need new metadata. A scan also removes missing folders from the index. The app listens on loopback only and has no login. Run one instance per library and avoid editing files during operations.
+Open [Musicdup](http://127.0.0.1:8765) and select **Scan library**. Use **Scan library** again after changing files. File size and modification time determine which tracks need new metadata. A scan also removes missing folders from the index. The app listens on loopback by default and has no login. Run one instance per library and avoid editing files during operations.
 
-By default, a library named `Library` has a sibling directory named `.Library.musicdup` for SQLite and quarantine. Use `--state /path/to/state` to set another writable directory outside the library **on the same filesystem**. Keep this directory with the library for restores. Use `--port` to change the local port.
+To reach the app from another machine, pass `--host` with an address to listen on, for example `--host 192.168.1.20`. Browsers can then use that address. To listen on all interfaces, use `--host 0.0.0.0` and name every hostname or address browsers will use with a repeated `--allow-host`, for example `--allow-host 192.168.1.20 --allow-host nas.local`. Requests with any other `Host` header are rejected to block DNS rebinding. `--allow-host '*'` turns that check off. Anyone who can reach the port can move albums and copy tracks, so only bind to trusted networks or put an authenticating proxy in front.
+
+By default, a library named `Library` has a sibling directory named `.Library.musicdup` for SQLite and quarantine. A library at the root of a drive or network share, such as `Z:\` or `\\server\music`, keeps that directory inside it as `.musicdup`, and scans skip it. Use `--state /path/to/state` to set another writable directory **on the same filesystem**, either outside the library or directly inside it. Keep this directory with the library for restores. Use `--port` to change the local port.
 
 For optional audio checks, put FFmpeg and Chromaprint's `fpcalc` on PATH before starting the server. On macOS with Homebrew, use `brew install ffmpeg chromaprint`.
 

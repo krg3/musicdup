@@ -11,6 +11,10 @@ from pathlib import Path
 from .catalog import AUDIO, DISC, EXTRA, groups, pixels, read, suffix, summarize
 
 
+# Windows folders at a drive root that are not music and often deny access
+SYSTEM = {"$recycle.bin", "system volume information"}
+
+
 def require(ok, message):
     if not ok:
         raise ValueError(message)
@@ -85,9 +89,12 @@ class Library:
         self.state = Path(state).resolve()
         require(
             self.root.is_dir()
-            and not self.state.is_relative_to(self.root)
-            and not self.root.is_relative_to(self.state),
-            "Choose separate library and state directories",
+            and not self.root.is_relative_to(self.state)
+            and (
+                not self.state.is_relative_to(self.root)
+                or self.state.parent == self.root
+            ),
+            "Choose a state directory outside the library or directly inside it",
         )
         self.state.mkdir(parents=True, exist_ok=True)
         self.q = self.state / "quarantine"
@@ -191,6 +198,11 @@ class Library:
             for base, dirs, names in os.walk(self.root, onerror=fail):
                 folder = Path(base)
                 if folder == self.root:
+                    dirs[:] = [
+                        d
+                        for d in dirs
+                        if folder / d != self.state and d.lower() not in SYSTEM
+                    ]
                     continue
                 discs = [d for d in dirs if DISC.fullmatch(d)]
                 dirs[:] = [d for d in dirs if d not in discs]
