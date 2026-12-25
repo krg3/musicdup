@@ -156,19 +156,51 @@ def bundle_audio(cache, dest):
                 shutil.copyfileobj(binary, output)
 
 
+# Files the portable build cannot start without
+RUNTIME_FILES = (
+    "python.exe",
+    "python3.dll",
+    "python313.dll",
+    "vcruntime140.dll",
+    "DLLs/_sqlite3.pyd",
+    "DLLs/_tkinter.pyd",
+    "Lib/encodings/__init__.py",
+    "tcl/tcl8.6/init.tcl",
+)
+PACKAGE_FILES = (
+    "musicdup/__main__.py",
+    "musicdup/index.html",
+    "musicdup/tools/ffmpeg.exe",
+    "musicdup/tools/fpcalc.exe",
+)
+
+
+def missing(folder, names):
+    return [name for name in names if not (folder / name).is_file()]
+
+
+def check_archive(path):
+    """Refuse to ship a package that lost files on the way into the archive."""
+    with zipfile.ZipFile(path) as archive:
+        present = set(archive.namelist())
+    wanted = ["Musicdup/Musicdup.cmd"]
+    wanted += [f"Musicdup/runtime/{n}" for n in RUNTIME_FILES]
+    wanted += [f"Musicdup/runtime/Lib/site-packages/{n}" for n in PACKAGE_FILES]
+    if lost := [n for n in wanted if n not in present]:
+        sys.exit("Incomplete Windows package, missing: " + ", ".join(lost))
+
+
 def windows(work):
     cache = Path(os.environ.get("MUSICDUP_RUNTIME_CACHE", work)).resolve()
     runtimes = cache / "python"
-    uv(
-        "python",
-        "install",
-        "--no-bin",
-        "--no-registry",
-        "--install-dir",
-        runtimes,
-        RUNTIME,
-    )
     runtime = runtimes / RUNTIME
+    install = ["python", "install", "--no-bin", "--no-registry"]
+    uv(*install, "--install-dir", runtimes, RUNTIME)
+    if missing(runtime, RUNTIME_FILES):
+        # uv accepts a damaged cached runtime as already installed.
+        uv(*install, "--reinstall", "--install-dir", runtimes, RUNTIME)
+    if lost := missing(runtime, RUNTIME_FILES):
+        sys.exit(f"Incomplete Python runtime in {runtime}, missing: {', '.join(lost)}")
     req = work / "requirements.txt"
     uv("export", "--locked", "--no-dev", "--no-emit-project", "-o", req)
     deps = work / "dependencies"
@@ -193,7 +225,8 @@ def windows(work):
         ROOT / "packaging/licenses", deps / "musicdup" / "tools" / "licenses"
     )
     dest = DIST / f"musicdup-{VERSION}-windows-x64.zip"
-    with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as archive:
+    draft = work / dest.name
+    with zipfile.ZipFile(draft, "w", zipfile.ZIP_DEFLATED) as archive:
         for base, target, skip in [
             (
                 runtime,
@@ -215,6 +248,8 @@ def windows(work):
         archive.write(ROOT / "README.md", "Musicdup/README.md")
         launcher = (ROOT / "packaging/Musicdup.cmd").read_text().replace("\n", "\r\n")
         archive.writestr("Musicdup/Musicdup.cmd", launcher)
+    check_archive(draft)
+    shutil.move(draft, dest)
     return dest
 
 
