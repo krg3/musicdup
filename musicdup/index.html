@@ -33,7 +33,7 @@ async function poll(){
  const d=await api('/status')
  $('notice').textContent=d.error||d.progress||''
  const r=d.report
- if(r&&!d.error)$('notice').innerHTML=r.log?`Quick cleanup quarantined ${r.moved} files (${size(r.size)}).${r.failed?` ${r.failed} failed.`:''}${r.left?` ${r.left} log entries need no move or need your review.`:''} <a href="/log/${esc(r.log)}">Download log</a>`:'Nothing to clean up.'
+ if(r&&!d.error)$('notice').innerHTML=r.log?`Quick cleanup quarantined ${r.moved} files (${size(r.size)}).${r.failed?` ${r.failed} failed.`:''}${r.review?` ${r.review} copies skipped for review; the log says why.`:''}${r.unique?` ${r.unique} songs stay because the kept copy lacks them.`:''} <a href="/log/${esc(r.log)}">Download log</a>`:'Nothing to clean up.'
  document.querySelector('main').inert=d.busy
  document.querySelector('nav').inert=d.busy
  document.querySelector('header').inert=d.busy
@@ -90,7 +90,7 @@ function controls(){
  <button onclick="run('reset')" ${data.hidden?'':'disabled'}>Reset decisions (${data.hidden})</button>`
 }
 function cleanup(){
- if(confirm(`Clean up all ${data.groups.length} groups?\n\nThe suggested copy of each album stays. A log is written first, then duplicates move to quarantine. Songs without a match stay in place, and so do copies that sound better than the suggested one.\n\nNothing is deleted. You can restore from Quarantine.`))run('cleanup','',0)
+ if(confirm(`Clean up all ${data.groups.length} groups?\n\nThe suggested copy of each album stays. A log is written first, then duplicates move to quarantine. Between versions, better sound quality wins, even over a copy with more tracks. Songs the better version lacks stay in place.\n\nNothing is deleted. You can restore from Quarantine.`))run('cleanup','',0)
 }
 function move(){
  if(current.replaceable){

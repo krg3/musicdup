@@ -209,7 +209,7 @@ class Library:
             best = copies[0]
             copies = [a.copy() for a in copies]
             for a in copies[1:]:
-                a["why"] = why(best, a)
+                a["why"] = why(best, a, confidence == "Versions")
             for a in copies:
                 for field in ("rank", "positions", "version", "songs", "strict"):
                     del a[field]
@@ -548,14 +548,18 @@ class Library:
                         row(g, a, n, "left in place", reason, f["size"])
                 if pairs:
                     steps.append((keep, a, pairs, whole, planned))
-        # A kept file can itself lose to another version. Name the final survivor.
-        final = {r["file"]: r["kept_file"] for r in rows if r["kept_file"]}
-        for r in rows:
-            while r["kept_file"] in final:
-                r["kept_file"] = final[r["kept_file"]]
         return steps, rows
 
     def write_log(self, path, rows):
+        # A kept file can itself lose to another version. Name the final survivor.
+        final = {
+            r["file"]: r["kept_file"]
+            for r in rows
+            if r["kept_file"] and not r["result"].startswith("failed")
+        }
+        for r in rows:
+            while r["kept_file"] in final:
+                r["kept_file"] = final[r["kept_file"]]
         self.log_dir.mkdir(exist_ok=True)
         draft = path.with_suffix(".tmp")
         # The byte order mark lets spreadsheets recognize UTF-8.
@@ -572,11 +576,40 @@ class Library:
     def cleanup(self):
         steps, rows = self.plan()
         if not rows:
-            self.report = dict(moved=0, size=0, failed=0, left=0, log="")
+            self.report = dict(moved=0, size=0, failed=0, review=0, unique=0, log="")
             return
         name = f"cleanup-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}.csv"
         log = self.log_dir / name
-        self.write_log(log, rows)
+        done = []
+        while True:
+            self.write_log(log, done + rows)
+            self.run_steps(steps, log, done + rows)
+            # Songs left behind can still match another copy, so look again.
+            if not steps or any(r["result"].startswith("failed") for r in rows):
+                break
+            done += rows
+            self.refresh()
+            steps, rows = self.plan()
+            # Newer entries replace what earlier passes said about the same file.
+            newer = {r["file"] for r in rows}
+            done = [
+                r
+                for r in done
+                if r["result"] == "quarantined" or r["file"] not in newer
+            ]
+        rows = done + rows
+        moved = [r for r in rows if r["result"] == "quarantined"]
+        left = [r for r in rows if r["result"] == "left in place"]
+        self.report = dict(
+            moved=len(moved),
+            size=sum(r["size_bytes"] for r in moved),
+            failed=sum(r["result"].startswith("failed") for r in rows),
+            review=sum(r["size_bytes"] == "" for r in left),
+            unique=sum(r["size_bytes"] != "" for r in left),
+            log=name,
+        )
+
+    def run_steps(self, steps, log, rows):
         try:
             for keep, a, pairs, whole, planned in steps:
                 self.progress = f"Quarantining {a['path']}"
@@ -604,14 +637,6 @@ class Library:
                     )
         finally:
             self.write_log(log, rows)
-        moved = [r for r in rows if r["result"] == "quarantined"]
-        self.report = dict(
-            moved=len(moved),
-            size=sum(r["size_bytes"] for r in moved),
-            failed=sum(r["result"].startswith("failed") for r in rows),
-            left=sum(r["result"] == "left in place" for r in rows),
-            log=name,
-        )
 
     def act(self, key, action, index=0):
         self.report = None

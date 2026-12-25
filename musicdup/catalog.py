@@ -9,7 +9,15 @@ from PIL import Image
 
 AUDIO = set("flac mp3 m4a mp4 ogg opus oga wav aiff aif ape wv wma mpc".split())
 EXTRA = set("log cue pdf txt jpg jpeg png webp m3u m3u8 nfo sfv md5".split())
-DISC = re.compile(r"(?:cd|disc|disk)[ _.-]*(\d+)", re.I)
+# Disc folders, including MusicBrainz medium names such as "12 Vinyl 01"
+DISC = re.compile(
+    r"""(?:(?:7|10|12)["\u201d\u2033]?[ _-]*(?:inch[ _-]*)?(?=vinyl))?
+    (?:(?:hybrid|enhanced|shm|blu-spec|copy[ ]control)[ _-]+)?
+    (?:cd(?:-?r)?|hdcd|sacd|disc|disk|digital[ _-]media|vinyl|cassette
+    |dvd(?:-?(?:audio|video))?|blu-?ray)
+    [ _.-]*(\d+)""",
+    re.I | re.X,
+)
 LOSSLESS = {"flac", "alac", "wave", "aiff", "monkeysaudio"}
 FEATURING = re.compile(r"[(\[](?:feat|ft|featuring)\b[^)\]]*[)\]]")
 # Folder cues for a different recording or mix, not just another pressing
@@ -110,7 +118,19 @@ def quality(t):
     return lossless, t["bits"] * t["rate"] if lossless else t["kbps"]
 
 
-def why(best, other):
+def grade(a):
+    """Coarse sound quality, so near-equal lossy bitrates count as the same."""
+    lossless, value = a["rank"][3:5]
+    return lossless, value if lossless else round(value / 32)
+
+
+def version_rank(a):
+    """Between versions, sound quality comes before the number of tracks."""
+    rank = a["rank"]
+    return [rank[2], *grade(a), *rank[:2], *rank[4:]]
+
+
+def why(best, other, versions=False):
     """Explain the first ranking measure that put one copy behind another."""
     x, y = best["rank"], other["rank"]
     unit = 1 / 1000 if x[3] else 1
@@ -126,6 +146,9 @@ def why(best, other):
         "its artwork is smaller",
         "it has fewer logs, cue sheets or booklets",
     ]
+    if versions:
+        x, y = version_rank(best), version_rank(other)
+        reasons = [reasons[i] for i in (2, 3, 4, 0, 1, 4, 5, 6, 7, 8)]
     for reason, a, b in zip(reasons, x, y):
         if a != b:
             return reason
@@ -139,7 +162,8 @@ def better(source, keep, pairs):
     if sum(q[0] for q in old) != sum(q[0] for q in new):
         return sum(q[0] for q in old) > sum(q[0] for q in new)
     # Average bitrates of equivalent variable-bitrate files differ slightly.
-    return sum(q[1] for q in old) > 1.05 * sum(q[1] for q in new)
+    slack = 0.05 * sum(q[1] for q in new) if all(q[0] for q in new) else 32 * len(new)
+    return sum(q[1] for q in old) > sum(q[1] for q in new) + slack
 
 
 def songs(files):
@@ -376,7 +400,8 @@ def groups(albums):
         sets = []
         for a in sorted(candidates, key=lambda a: a["rank"], reverse=True):
             for group in sets:
-                if all(match(a, b) for b in group):
+                # A shorter copy that sounds better competes as another version.
+                if grade(a) <= grade(group[0]) and all(match(a, b) for b in group):
                     group.append(a)
                     break
             else:
@@ -395,7 +420,7 @@ def groups(albums):
                 )
         # The best copy of each release then competes with the other releases.
         rivals = []
-        for best, *_ in sets:
+        for best in sorted((s[0] for s in sets), key=version_rank, reverse=True):
             for group in rivals:
                 if match_versions(group[0], best):
                     group.append(best)

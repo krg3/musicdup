@@ -2,6 +2,7 @@ import csv
 import shutil
 import time
 import wave
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -353,8 +354,8 @@ def test_single_better_file(horses):
     release(folder, FIRST[1:2], prefix="hi ", rate=16000)
     (folder / "hi 01 That Ol' Wind.wav").rename(folder / "copy.wav")
     g = horses.detail(scan(horses))
-    assert [a["count"] for a in g["copies"]] == [5, 1]
-    assert g["replaceable"][0][1] == ["copy.wav"]
+    assert [a["count"] for a in g["copies"]] == [1, 5]
+    assert g["replaceable"][0][1] == ["02 That Ol' Wind.wav"]
 
 
 def test_identical_tags_in_one_folder(horses):
@@ -386,8 +387,6 @@ def test_restore_after_interrupted_file_move(horses):
     release(folder, SECOND, "two", "b ")
     before = names(folder)
     key = scan(horses)
-    from pathlib import Path
-
     rename, calls = Path.rename, []
 
     def flaky(self, target):
@@ -450,14 +449,77 @@ def test_cleanup_logs_before_moving(horses):
     assert client.get("/log/index.sqlite").status_code == 404
 
 
-def test_cleanup_leaves_better_quality(horses):
+def test_cleanup_prefers_quality_over_track_count(horses):
     release(horses.root / "long", SECOND, "one")
     release(horses.root / "good", FIRST, "two", rate=16000)
     scan(horses)
     horses.act("", "cleanup")
     assert len(names(horses.root / "good")) == 5
-    (row,) = log_rows(horses)
-    assert row["result"] == "left in place" and "Better quality" in row["reason"]
+    assert names(horses.root / "long") == ["04 To Make You Feel My Love.wav"]
+    assert horses.report["moved"] == 5 and horses.report["unique"] == 1
+    rows = log_rows(horses)
+    assert [r["file"] for r in rows if r["result"] == "left in place"] == [
+        str(Path("long/04 To Make You Feel My Love.wav"))
+    ]
+    assert "average quality is lower" in rows[0]["reason"]
+
+
+def test_same_release_prefers_quality(horses):
+    release(horses.root / "long", FIRST, "one")
+    release(horses.root / "good", FIRST[:4], "one", rate=16000)
+    scan(horses)
+    horses.act("", "cleanup")
+    assert names(horses.root / "long") == ["05 Ireland.wav"]
+    assert len(names(horses.root / "good")) == 4
+
+
+def test_cleanup_repeats_for_album_in_parts(horses):
+    # Unrecognized part folders each replace some songs of the full copy
+    release(horses.root / "full", SECOND, "one")
+    release(horses.root / "Part A", SECOND[:3], "two", rate=16000)
+    release(horses.root / "Part B", SECOND[3:], "two", rate=16000)
+    scan(horses)
+    horses.act("", "cleanup")
+    assert names(horses.root / "full") == []
+    assert horses.report["moved"] == 6 and horses.report["unique"] == 0
+    assert all((horses.root / r["kept_file"]).is_file() for r in log_rows(horses))
+
+
+def test_vinyl_discs_inside_other_version(horses):
+    folder = horses.root / "The Clash/London Calling (1979)"
+    release(folder, SECOND, "one")
+    release(folder / "12 Vinyl 01", SECOND[:3], "two", rate=16000)
+    release(folder / "12 Vinyl 02", SECOND[3:], "two", rate=16000)
+    g = horses.detail(scan(horses))
+    assert len(horses.results) == 1
+    assert [(a["count"], a["complete"]) for a in g["copies"]] == [(6, True)] * 2
+    assert g["copies"][0]["tracks"][-1]["disc"] == 2
+    horses.act("", "cleanup")
+    assert len(names(folder)) == 6
+    assert len(names(folder / "12 Vinyl 01")) == 3
+    horses.refresh()
+    assert not horses.results
+    horses.act(horses.history[0]["id"], "restore")
+    assert len(names(folder)) == 12
+
+
+def test_disc_folder_names():
+    from musicdup.catalog import DISC
+
+    for name, disc in {
+        "CD1": 1,
+        "Disc 2": 2,
+        "12 Vinyl 01": 1,
+        '12" Vinyl 02': 2,
+        "Vinyl 3": 3,
+        "Digital Media 02": 2,
+        "Hybrid SACD 01": 1,
+        "CD-R 1": 1,
+        "DVD-Video 02": 2,
+    }.items():
+        assert int(DISC.fullmatch(name)[1]) == disc
+    for name in ("LP5", "1979", "12 Songs", "Vinyl", "Live 1", "12 CD"):
+        assert not DISC.fullmatch(name)
 
 
 def test_cleanup_follows_chain_and_keeps_unique_songs(horses):
