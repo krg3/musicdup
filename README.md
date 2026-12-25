@@ -1,6 +1,6 @@
 # Musicdup
 
-Review duplicate albums in a local music library. Scanning reads tags and stores an index. Moving albums and copying missing tracks require separate actions. There is no permanent delete command.
+Find albums with several versions of the same tracks in a local music library, whether the versions share a folder or sit in separate ones. Scanning reads tags and stores an index. Moving albums and copying missing tracks require separate actions. There is no permanent delete command.
 
 ## Debian 13
 
@@ -46,26 +46,33 @@ For optional audio checks, put FFmpeg and Chromaprint's `fpcalc` on PATH before 
 
 ## Library layout
 
-Each album copy needs its own directory below the library root. Numbered subfolders such as `CD1` and `Disc 2` are treated as discs of the parent album. Files directly in the library root are skipped. Mixed encodings in one folder with duplicate track positions, loose singles, and matches across different albums are outside the current scope.
+Album folders must sit below the library root. A folder can hold one album copy or several versions mixed together. Numbered subfolders such as `CD1` and `Disc 2` are treated as discs of the parent album. Files directly in the library root are skipped. Matches across different album titles are outside the current scope.
 
-The scanner uses Mutagen, with tag mappings for common ID3, Vorbis and MP4 fields. It skips folders without a usable artist, album, ordered titles and unique track numbers. Tag support varies by format. An unreadable file is counted as an error. Files with inconsistent album-level tags can exclude a folder from matching.
+The scanner uses Mutagen, with tag mappings for common ID3, Vorbis and MP4 fields. It skips tracks without a usable artist, album and title. Tag support varies by format. An unreadable file is counted as an error. A folder with inconsistent album-level tags, repeated track numbers or missing track numbers can only match as **Versions**.
 
 ## Review
 
+- **Versions** groups hold different releases or encodings of the same album. Tracks pair by title and performer with durations within ten seconds. Case, punctuation, featured-artist notes, track numbers, years and release IDs can differ. Separate folders must share at least two songs and 60% of the smaller copy. Folder names that mark a live, remix, mono, stereo or compilation copy keep it apart from others.
+- Versions sharing a folder are separated by release ID, then codec, release details and resolution. If none of those tell them apart, the best file of each song forms the suggested copy.
+- **High**, **Review** and **Incomplete** groups hold copies of one release in separate folders, under the stricter rules below. An album with both kinds appears as two groups.
 - Artist and album comparisons ignore case and repeated spaces. Edition text stays in the title. Conflicting release IDs, years, labels, catalogue numbers, disc totals, declared track totals, edition tags and selected directory cues separate releases. Missing information can hide differences between releases.
 - Shared positions must have matching titles, compatible performers and durations within three seconds. The aggregate duration difference across shared tracks must be within one second per track, with a five-second minimum tolerance.
 - **Incomplete** includes gaps and strict subsets covering at least two tracks and 60% of the larger copy. **High** requires a common MusicBrainz release ID, matching positions, no detected gaps and no known errors. Other groups require **Review**. Undeclared missing final tracks can go undetected.
-- The suggestion considers completeness, readable track count, errors, lossless codec, resolution or bitrate, encoding consistency, tag count, artwork pixel count and extras. Codec metadata cannot establish whether lossless audio came from a lossy source.
+- The suggestion compares copies in this order, and the first difference decides: no gaps, readable track count, fewest errors, fully lossless, average resolution (lossless) or bitrate (lossy), fewest mixed formats, tag count, artwork pixel count and extras. Each other copy shows why it ranked lower. Codec metadata cannot establish whether lossless audio came from a lossy source.
 - **Verify with FFmpeg** decodes each track in the group. **Compare fingerprints** runs only on request for ambiguous groups. It displays raw bit agreement against the first copy at corresponding positions. Timing offsets can lower agreement. This score never authorizes a move.
 - **Ignore group** and **Mark distinct releases** save different decisions and hide that group. Changed files or membership can bring it back. **Reset decisions** clears both kinds across the library.
 
 ## File operations and recovery
 
-**Quarantine others** moves entire rejected folders including artwork and extras to `quarantine/<operation-id>/<original-relative-path>` within the state directory. Review the paths first. The selected copy must have the largest track count and no known errors. The app checks file sizes and timestamps again and blocks moves of folders containing links, unrecognized files or unrelated subdirectories.
+**Quick cleanup** keeps the suggested copy in every undecided group, including groups hidden by the filter, and quarantines the duplicates. Before moving anything it writes a CSV log to `logs/` in the state directory with each file, the reason and the file kept in its place. Afterward the log records the result of each move. If the log cannot be written, nothing moves. A track moves only when the kept copy has the same song. A copy that is lossless where the suggested one is lossy, or more than 5% higher in average quality, stays in place for review. Suggested copies with known errors and folders changed since the last scan are also skipped. Download logs from the **Quarantine** window.
+
+For **Versions**, **Quarantine others** moves only tracks whose song is in the kept version. Other tracks stay in place and are marked before you confirm. A separate folder moves whole when all its tracks are replaced. Any version without known errors can be kept, including a shorter one. Merging is unavailable.
+
+For other groups, **Quarantine others** moves entire rejected folders including artwork and extras to `quarantine/<operation-id>/<original-relative-path>` within the state directory. Review the paths first. The selected copy must have the largest track count and no known errors. The app checks file sizes and timestamps again and blocks moves of folders containing links, unrecognized files or unrelated subdirectories.
 
 **Quarantine exact copies** processes all visible and filtered-out undecided groups in the index. Only high-confidence groups already verified with FFmpeg qualify. Every relative filename and SHA-256 file digest must match the suggested copy, including extras. The estimate shown before review sums logical sizes of all candidate folders except suggestions. Hard links, filesystem compression and changed choices affect actual savings. Quarantine itself frees no space.
 
-Use **Quarantine → Restore** to return an unchanged folder to its original location. Occupied destinations block restoration. Moves are recorded individually before rename. If interrupted, check quarantine and rescan. A batch can finish partially. Even without the database, the directory beneath each operation ID retains the original relative path.
+Use **Quarantine → Restore** to return an unchanged folder, or the tracks moved out of one, to the original location. Occupied destinations block restoration. Moves are recorded individually before rename. If interrupted, check quarantine and rescan. A batch can finish partially. Even without the database, the directory beneath each operation ID retains the original relative path.
 
 **Merge missing tracks** copies missing disc and track positions to the selected folder using source filenames. This can mix formats. Existing files are never overwritten. Originals remain in place. The merge has no automatic undo. Rescan after an interrupted copy. Keep an independent backup.
 

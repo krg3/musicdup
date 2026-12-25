@@ -50,6 +50,8 @@ def create_app(lib, hosts=()):
                 history=lib.history,
                 root=str(lib.root),
                 hidden=lib.hidden,
+                logs=lib.logs,
+                report=lib.report,
                 ffmpeg=bool(audio_tool("ffmpeg")),
                 fpcalc=bool(audio_tool("fpcalc")),
                 groups=[
@@ -63,6 +65,12 @@ def create_app(lib, hosts=()):
             if status["busy"] or key not in lib.results:
                 raise HTTPException(409)
             return lib.detail(key)
+
+    @app.get("/log/{name}")
+    def log(name: str):
+        if name not in lib.logs:
+            raise HTTPException(404)
+        return FileResponse(lib.log_dir / name, media_type="text/csv", filename=name)
 
     @app.post("/action")
     def action(request: Request, action: str, key: str = "", index: int = 0):

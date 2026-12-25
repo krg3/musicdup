@@ -1,3 +1,4 @@
+import csv
 import shutil
 import time
 import wave
@@ -5,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
-from mutagen.id3 import TALB, TIT2, TPE1, TRCK, TXXX
+from mutagen.id3 import TALB, TDRC, TIT2, TPE1, TRCK, TXXX
 from mutagen.wave import WAVE
 
 from musicdup.__main__ import create_app
@@ -227,7 +228,7 @@ def test_duration_mismatch(lib):
     from musicdup.catalog import match
 
     scan(lib)
-    a, b = lib.cache["a"][0], lib.cache["b"][0]
+    a, b = lib.cache["a"][0][0], lib.cache["b"][0][0]
     assert match(a, b)
     b["positions"]["1.1"] = ("song 1", 10, "pink floyd")
     assert not match(a, b)
@@ -245,3 +246,245 @@ def test_bundled_tools_precede_path(tmp_path, monkeypatch):
             binary = tools / (name + ".exe")
             binary.touch()
             assert library.audio_tool(name) == str(binary.resolve())
+
+
+FIRST = [
+    ("The Old Stuff", 12),
+    ("That Ol' Wind", 22),
+    ("Rollin'", 8),
+    ("It's Midnight Cinderella", 2),
+    ("Ireland", 5),
+]
+SECOND = [
+    ("The Old Stuff", 12),
+    ("That Ol\u2019 Wind", 23),
+    ("Rollin\u2019", 4),
+    ("To Make You Feel My Love", 15),
+    ("It\u2019s Midnight Cinderella", 4),
+    ("Ireland", 5),
+]
+
+
+def release(folder, tracks, mb="", prefix="", rate=8000, year="1995"):
+    folder.mkdir(parents=True, exist_ok=True)
+    for i, (title, seconds) in enumerate(tracks, 1):
+        path = folder / f"{prefix}{i:02} {title}.wav"
+        with wave.open(str(path), "wb") as w:
+            w.setparams((1, 1, rate, 0, "NONE", "none"))
+            w.writeframes(bytes(rate * seconds))
+        audio = WAVE(path)
+        audio.add_tags()
+        for tag in [
+            TALB(text="Fresh Horses"),
+            TIT2(text=title),
+            TPE1(text="Garth Brooks"),
+            TRCK(text=f"{i}/{len(tracks)}"),
+            TDRC(text=year),
+        ]:
+            audio.tags.add(tag)
+        if mb:
+            audio.tags.add(TXXX(desc="MusicBrainz Album Id", text=mb))
+        audio.save()
+
+
+@pytest.fixture
+def horses(tmp_path):
+    (tmp_path / "music").mkdir()
+    return Library(tmp_path / "music", tmp_path / "state", 2)
+
+
+def names(folder):
+    return sorted(p.name for p in folder.rglob("*") if p.is_file())
+
+
+@pytest.mark.parametrize("mb", [("one", "two"), ("", "")])
+def test_versions_in_one_folder(horses, mb):
+    folder = horses.root / "Fresh Horses"
+    release(folder, FIRST, mb[0], "a ")
+    release(folder, SECOND, mb[1], "b ")
+    (folder / "notes.xyz").write_text("keep")
+    before = names(folder)
+    g = horses.detail(scan(horses))
+    assert len(horses.results) == 1 and g["confidence"] == "Versions"
+    assert [a["count"] for a in g["copies"]] == [6, 5]
+    assert g["savings"] == g["copies"][1]["size"]
+    horses.act(g["id"], "quarantine")
+    left = names(folder)
+    assert len(left) == 7 and sum(n.startswith("a ") for n in left) == 0
+    horses.refresh()
+    assert not horses.results
+    horses.act(horses.history[0]["id"], "restore")
+    assert names(folder) == before
+    assert scan(horses) == g["id"]
+    assert not horses.history
+
+
+def test_unique_songs_stay(horses):
+    folder = horses.root / "Fresh Horses"
+    release(folder, FIRST, "one", "a ")
+    release(folder, SECOND, "two", "b ")
+    g = horses.detail(scan(horses))
+    assert len(g["replaceable"][1][0]) == 5
+    horses.act(g["id"], "quarantine", 1)
+    assert names(folder) == sorted(
+        [f"a {i:02} {t}.wav" for i, (t, _) in enumerate(FIRST, 1)]
+        + ["b 04 To Make You Feel My Love.wav"]
+    )
+
+
+def test_versions_in_two_folders(horses):
+    release(horses.root / "old", FIRST, "one")
+    release(horses.root / "new", SECOND, "two", year="2005")
+    g = horses.detail(scan(horses))
+    assert g["confidence"] == "Versions"
+    assert [a["path"] for a in g["copies"]] == ["new", "old"]
+    with pytest.raises(ValueError):
+        horses.act(g["id"], "merge", 1)
+    horses.act(g["id"], "quarantine")
+    assert not (horses.root / "old").exists()
+    horses.refresh()
+    horses.act(horses.history[0]["id"], "restore")
+    assert len(names(horses.root / "old")) == 5
+
+
+def test_single_better_file(horses):
+    folder = horses.root / "Fresh Horses"
+    release(folder, FIRST)
+    release(folder, FIRST[1:2], prefix="hi ", rate=16000)
+    (folder / "hi 01 That Ol' Wind.wav").rename(folder / "copy.wav")
+    g = horses.detail(scan(horses))
+    assert [a["count"] for a in g["copies"]] == [5, 1]
+    assert g["replaceable"][0][1] == ["copy.wav"]
+
+
+def test_identical_tags_in_one_folder(horses):
+    folder = horses.root / "Fresh Horses"
+    release(folder, FIRST)
+    for path in list(folder.iterdir())[:3]:
+        shutil.copy(path, path.with_stem(path.stem + " (1)"))
+    g = horses.detail(scan(horses))
+    assert [a["count"] for a in g["copies"]] == [5, 3]
+    horses.act(g["id"], "quarantine")
+    assert names(folder) == sorted(
+        f"{i:02} {t}.wav" for i, (t, _) in enumerate(FIRST, 1)
+    )
+
+
+def test_not_versions(horses):
+    # A repeated title within one release and an unrelated same-named album
+    release(horses.root / "a", [("Interlude", 3), ("Song", 9), ("Interlude", 3)], "x")
+    release(horses.root / "b", [("Other", 3), ("Else", 9)], "y")
+    release(horses.root / "Live", [("Interlude", 3), ("Song", 9)], "z")
+    horses.scan()
+    horses.refresh()
+    assert not horses.results
+
+
+def test_restore_after_interrupted_file_move(horses):
+    folder = horses.root / "Fresh Horses"
+    release(folder, FIRST, "one", "a ")
+    release(folder, SECOND, "two", "b ")
+    before = names(folder)
+    key = scan(horses)
+    from pathlib import Path
+
+    rename, calls = Path.rename, []
+
+    def flaky(self, target):
+        calls.append(self)
+        if len(calls) == 3:
+            raise OSError("disk")
+        return rename(self, target)
+
+    with patch.object(Path, "rename", flaky), pytest.raises(OSError):
+        horses.act(key, "quarantine")
+    assert len(names(folder)) == len(before) - 2
+    horses.refresh()
+    horses.act(horses.history[0]["id"], "restore")
+    assert names(folder) == before
+
+
+def test_versions_fingerprint_pairs_by_song(horses):
+    release(horses.root / "old", FIRST, "one")
+    release(horses.root / "new", SECOND, "two")
+    key = scan(horses)
+    with (
+        patch("musicdup.library.shutil.which", return_value="fpcalc"),
+        patch("musicdup.library.fingerprint", return_value=[1, 2, 3]),
+    ):
+        horses.act(key, "fingerprint")
+    assert all(
+        t["similarity"] == 100 for t in horses.detail(key)["copies"][1]["tracks"]
+    )
+
+
+def log_rows(lib):
+    with (lib.log_dir / lib.report["log"]).open(encoding="utf-8-sig") as f:
+        return list(csv.DictReader(f))
+
+
+def test_cleanup_logs_before_moving(horses):
+    folder = horses.root / "Fresh Horses"
+    release(folder, FIRST, "one", "a ")
+    release(folder, SECOND, "two", "b ")
+    scan(horses)
+    move, seen = horses.move_files, []
+
+    def spy(*args):
+        log = next(horses.log_dir.glob("*.csv")).read_text(encoding="utf-8-sig")
+        seen.append((log.count("planned"), len(names(folder))))
+        move(*args)
+
+    with patch.object(horses, "move_files", spy):
+        horses.act("", "cleanup")
+    assert seen == [(5, 11)]
+    rows = log_rows(horses)
+    assert {r["result"] for r in rows} == {"quarantined"}
+    assert all("fewer tracks (5 vs 6)" in r["reason"] for r in rows)
+    assert all((horses.root / r["kept_file"]).is_file() for r in rows)
+    assert not any((horses.root / r["file"]).exists() for r in rows)
+    horses.refresh()
+    assert not horses.results and horses.logs == [horses.report["log"]]
+    client = TestClient(create_app(horses))
+    assert client.get("/log/" + horses.logs[0]).status_code == 200
+    assert client.get("/log/index.sqlite").status_code == 404
+
+
+def test_cleanup_leaves_better_quality(horses):
+    release(horses.root / "long", SECOND, "one")
+    release(horses.root / "good", FIRST, "two", rate=16000)
+    scan(horses)
+    horses.act("", "cleanup")
+    assert len(names(horses.root / "good")) == 5
+    (row,) = log_rows(horses)
+    assert row["result"] == "left in place" and "Better quality" in row["reason"]
+
+
+def test_cleanup_follows_chain_and_keeps_unique_songs(horses):
+    # b loses to a, which has the same release; a then loses to the longer version
+    release(horses.root / "a", FIRST + [("Bonus", 30)], "one")
+    shutil.copytree(horses.root / "a", horses.root / "b")
+    release(horses.root / "c", SECOND + [("Extra", 40)], "two")
+    scan(horses)
+    assert len(horses.results) == 2
+    horses.act("", "cleanup")
+    assert not (horses.root / "b").exists()
+    assert names(horses.root / "a") == ["06 Bonus.wav"]
+    assert len(names(horses.root / "c")) == 7
+    for r in log_rows(horses):
+        if r["result"] == "quarantined":
+            assert (horses.root / r["kept_file"]).is_file()
+
+
+def test_cleanup_skips_changed_folder_and_needs_log(horses):
+    release(horses.root / "old", FIRST, "one")
+    release(horses.root / "new", SECOND, "two")
+    scan(horses)
+    with patch.object(horses, "write_log", side_effect=OSError("full")):
+        with pytest.raises(OSError):
+            horses.act("", "cleanup")
+    assert (horses.root / "old").exists()
+    (horses.root / "old/new.txt").write_text("changed")
+    horses.act("", "cleanup")
+    assert "Scan again" in log_rows(horses)[0]["reason"]
+    assert horses.report["moved"] == 0 and (horses.root / "old").exists()

@@ -1,14 +1,29 @@
+import csv
 import hashlib
 import json
 import os
 import shutil
 import sqlite3
 import subprocess
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .catalog import AUDIO, DISC, EXTRA, groups, pixels, read, suffix, summarize
+from .catalog import (
+    AUDIO,
+    DISC,
+    EXTRA,
+    better,
+    counterparts,
+    groups,
+    pixels,
+    read,
+    songs,
+    suffix,
+    versions,
+    why,
+)
 
 
 # Windows folders at a drive root that are not music and often deny access
@@ -47,6 +62,11 @@ def manifest(path):
 
 def stamp(files):
     return {name: dict(size=f["size"], time=f["time"]) for name, f in files.items()}
+
+
+def own(a, files):
+    """Limit a folder's files to those belonging to this copy."""
+    return files if a["files"] is None else {n: files[n] for n in a["files"]}
 
 
 def inspect_file(folder, name, meta):
@@ -98,6 +118,8 @@ class Library:
         )
         self.state.mkdir(parents=True, exist_ok=True)
         self.q = self.state / "quarantine"
+        self.log_dir = self.state / "logs"
+        self.report = None
         self.workers = workers
         self.db = sqlite3.connect(self.state / "index.sqlite", check_same_thread=False)
         self.db.executescript("""
@@ -105,6 +127,7 @@ class Library:
         CREATE TABLE IF NOT EXISTS albums(path TEXT PRIMARY KEY,data TEXT);
         CREATE TABLE IF NOT EXISTS decisions(id TEXT PRIMARY KEY,decision TEXT);
         CREATE TABLE IF NOT EXISTS moves(id TEXT PRIMARY KEY,path TEXT,files TEXT);
+        CREATE TABLE IF NOT EXISTS partial(id TEXT PRIMARY KEY);
         """)
         with self.db:
             self.db.execute(
@@ -142,13 +165,13 @@ class Library:
             if not files:
                 self.cache.pop(path, None)
                 continue
-            a = summarize(path, files)
-            if a:
+            copies = versions(path, files)
+            for a in copies:
                 a["version"] = hashlib.sha256(
-                    json.dumps(stamp(files), sort_keys=True).encode()
+                    json.dumps(stamp(own(a, files)), sort_keys=True).encode()
                 ).hexdigest()
             self.cache[path] = (
-                a,
+                copies,
                 sum("track" in f for f in files.values()),
                 sum("error" in f.get("track", {}) for f in files.values()),
             )
@@ -157,19 +180,38 @@ class Library:
             tracks=sum(v[1] for v in self.cache.values()),
             unreadable=sum(v[2] for v in self.cache.values()),
             folders=len(self.cache),
-            excluded=sum(v[0] is None for v in self.cache.values()),
+            excluded=sum(not v[0] for v in self.cache.values()),
         )
-        albums = (self.cache[p][0] for p in sorted(self.cache))
+        albums = (a for p in sorted(self.cache) for a in self.cache[p][0])
         self.results = {}
         for copies, confidence in groups(albums):
             key = hashlib.sha256(
-                json.dumps([(a["path"], a["version"]) for a in copies]).encode()
+                json.dumps(
+                    [
+                        (a["path"], a["version"], *([a["files"]] if a["files"] else []))
+                        for a in copies
+                    ]
+                ).encode()
             ).hexdigest()
             if key in decisions:
                 continue
+            savings = sum(a["size"] for a in copies[1:])
+            if confidence == "Versions":
+                savings = 0
+                for a in copies[1:]:
+                    files = self.get(a["path"])
+                    names = self.replaced(a, copies[0]["songs"], files)
+                    savings += (
+                        a["size"]
+                        if names is None
+                        else sum(files[n]["size"] for n in names)
+                    )
+            best = copies[0]
             copies = [a.copy() for a in copies]
+            for a in copies[1:]:
+                a["why"] = why(best, a)
             for a in copies:
-                for field in ("rank", "positions", "version"):
+                for field in ("rank", "positions", "version", "songs", "strict"):
                     del a[field]
             first = copies[0]
             self.results[key] = dict(
@@ -177,15 +219,19 @@ class Library:
                 artist=first["artist"],
                 album=first["album"],
                 confidence=confidence,
-                savings=sum(a["size"] for a in copies[1:]),
+                savings=savings,
                 copies=copies,
             )
         self.history = [
-            dict(id=i, path=p)
-            for i, p in self.db.execute("SELECT id,path FROM moves ORDER BY rowid DESC")
+            dict(id=i, path=p, files=len(json.loads(files)) if part else 0)
+            for i, p, files, part in self.db.execute(
+                "SELECT m.id,path,files,p.id FROM moves m "
+                "LEFT JOIN partial p ON p.id=m.id ORDER BY m.rowid DESC"
+            )
             if (self.q / i / p).exists()
         ]
         self.hidden = len(decisions)
+        self.logs = sorted((p.name for p in self.log_dir.glob("*.csv")), reverse=True)
 
     def scan(self):
         remaining = {p for (p,) in self.db.execute("SELECT path FROM albums")}
@@ -247,17 +293,32 @@ class Library:
         )
         return files
 
+    def replaced(self, a, kept, files):
+        """Files whose song is in the kept copy, or None for the whole folder."""
+        names = sorted(counterparts(songs(own(a, files)), kept))
+        audio = sum("track" in f for f in files.values())
+        return None if a["files"] is None and len(names) == audio else names
+
     def detail(self, key):
         g = self.results[key]
+        extra = {}
+        if g["confidence"] == "Versions":
+            found = [songs(own(a, self.get(a["path"]))) for a in g["copies"]]
+            # replaceable[keep][copy] lists the files that keeping one copy replaces
+            extra["replaceable"] = [
+                [sorted(counterparts(other, keep)) for other in found]
+                for keep in found
+            ]
         return {
             **g,
+            **extra,
             "copies": [
                 {
                     **a,
                     "tracks": sorted(
                         [
                             dict(f["track"], file=n)
-                            for n, f in self.get(a["path"]).items()
+                            for n, f in own(a, self.get(a["path"])).items()
                             if "track" in f
                         ],
                         key=lambda t: (t.get("disc", 0), t.get("n", 0)),
@@ -278,7 +339,14 @@ class Library:
         reference = {}
         for idx, a in enumerate(g["copies"]):
             files = self.checked(a)
-            for n, f in files.items():
+            mine = own(a, files)
+            pairs = {}
+            if action == "fingerprint" and g["confidence"] == "Versions":
+                if not idx:
+                    first = songs(mine)
+                else:
+                    pairs = counterparts(songs(mine), first)
+            for n, f in mine.items():
                 t = f.get("track")
                 if not t or "error" in t:
                     continue
@@ -309,6 +377,8 @@ class Library:
                     )
                 else:
                     k = t["disc"], t["n"]
+                    if g["confidence"] == "Versions":
+                        k = pairs.get(n) if idx else n
                     if not idx:
                         reference[k] = fingerprint(path)
                     elif k in reference:
@@ -341,10 +411,62 @@ class Library:
         with self.db:
             self.db.execute("DELETE FROM albums WHERE path=?", (path,))
 
+    def move_files(self, a, names):
+        files = self.checked(a)
+        path = a["path"]
+        uid = uuid.uuid4().hex
+        target = self.q / uid / path
+        require(target.resolve() == target, "Unsafe quarantine path")
+        with self.db:
+            self.db.execute(
+                "INSERT INTO moves VALUES(?,?,?)",
+                (uid, path, json.dumps({n: files[n] for n in names})),
+            )
+            self.db.execute("INSERT INTO partial VALUES(?)", (uid,))
+        try:
+            for n in names:
+                (target / n).parent.mkdir(parents=True, exist_ok=True)
+                (self.root / path / n).rename(target / n)
+                del files[n]
+        finally:
+            with self.db:
+                self.save(path, files)
+
+    def restore_files(self, uid, path, data):
+        dest = self.root / path
+        source = self.q / uid / path
+        found, safe = manifest(source)
+        # An interrupted move leaves some of the recorded files in the library.
+        require(
+            safe and found and all(stamp(data).get(n) == f for n, f in found.items()),
+            "Quarantined files changed",
+        )
+        require(
+            source.resolve() == source
+            and all(
+                (dest / n).resolve() == dest / n and not (dest / n).exists()
+                for n in found
+            ),
+            "Restore path occupied or unsafe",
+        )
+        files = self.get(path)
+        try:
+            for n in found:
+                (dest / n).parent.mkdir(parents=True, exist_ok=True)
+                (source / n).rename(dest / n)
+                files[n] = data[n]
+        finally:
+            with self.db:
+                self.save(path, files)
+        self.db.execute("DELETE FROM moves WHERE id=?", (uid,))
+        self.db.execute("DELETE FROM partial WHERE id=?", (uid,))
+
     def restore(self, uid):
         path, data = self.db.execute(
             "SELECT path,files FROM moves WHERE id=?", (uid,)
         ).fetchone()
+        if self.db.execute("SELECT 1 FROM partial WHERE id=?", (uid,)).fetchone():
+            return self.restore_files(uid, path, json.loads(data))
         dest = self.root / path
         source = self.q / uid / path
         require(
@@ -360,8 +482,142 @@ class Library:
         self.save(path, json.loads(data))
         self.db.execute("DELETE FROM moves WHERE id=?", (uid,))
 
+    def plan(self):
+        """Decide what quick cleanup moves, without touching any file."""
+        steps, rows = [], []
+
+        def row(g, a, name, result, reason, size="", kept=""):
+            rows.append(
+                dict(
+                    result=result,
+                    file=str(Path(a["path"]) / name),
+                    size_bytes=size,
+                    reason=reason,
+                    kept_file=kept,
+                    artist=g["artist"],
+                    album=g["album"],
+                    match=g["confidence"],
+                )
+            )
+            return rows[-1]
+
+        for g in self.results.values():
+            keep, *others = g["copies"]
+            for a in others:
+                self.progress = f"Planning cleanup of {a['path']}"
+                try:
+                    require(not keep["bad"], "The suggested copy has known errors")
+                    kept = own(keep, self.checked(keep))
+                    files = self.checked(a)
+                except (OSError, ValueError) as exc:
+                    row(g, a, "", "left in place", str(exc))
+                    continue
+                mine = own(a, files)
+                pairs = counterparts(songs(mine), songs(kept))
+                if better(mine, kept, pairs):
+                    row(
+                        g,
+                        a,
+                        "",
+                        "left in place",
+                        f"Better quality than the suggested copy in {keep['path']}, "
+                        f"but ranked below it because {a['why']}. Review by hand.",
+                    )
+                    continue
+                whole = (
+                    a["files"] is None
+                    and len(pairs) == sum("track" in f for f in files.values())
+                    and manifest(self.root / a["path"])[1]
+                )
+                planned = []
+                for n, f in sorted(mine.items()):
+                    if n in pairs:
+                        reason = (
+                            "Same song as the kept file. This copy ranked below the "
+                            f"one in {keep['path']} because {a['why']}."
+                        )
+                        kept_file = str(Path(keep["path"]) / pairs[n])
+                        planned.append(
+                            row(g, a, n, "planned", reason, f["size"], kept_file)
+                        )
+                    elif whole:
+                        reason = "Moves with its folder. Every track in it is replaced."
+                        planned.append(row(g, a, n, "planned", reason, f["size"]))
+                    elif "track" in f:
+                        reason = "No matching song in the kept copy"
+                        row(g, a, n, "left in place", reason, f["size"])
+                if pairs:
+                    steps.append((keep, a, pairs, whole, planned))
+        # A kept file can itself lose to another version. Name the final survivor.
+        final = {r["file"]: r["kept_file"] for r in rows if r["kept_file"]}
+        for r in rows:
+            while r["kept_file"] in final:
+                r["kept_file"] = final[r["kept_file"]]
+        return steps, rows
+
+    def write_log(self, path, rows):
+        self.log_dir.mkdir(exist_ok=True)
+        draft = path.with_suffix(".tmp")
+        # The byte order mark lets spreadsheets recognize UTF-8.
+        with draft.open(
+            "w", encoding="utf-8-sig", errors="backslashreplace", newline=""
+        ) as f:
+            out = csv.DictWriter(f, rows[0])
+            out.writeheader()
+            out.writerows(rows)
+            f.flush()
+            os.fsync(f.fileno())
+        draft.replace(path)
+
+    def cleanup(self):
+        steps, rows = self.plan()
+        if not rows:
+            self.report = dict(moved=0, size=0, failed=0, left=0, log="")
+            return
+        name = f"cleanup-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}.csv"
+        log = self.log_dir / name
+        self.write_log(log, rows)
+        try:
+            for keep, a, pairs, whole, planned in steps:
+                self.progress = f"Quarantining {a['path']}"
+                problem = "File is still in the library"
+                try:
+                    self.checked(keep)
+                    require(
+                        all(
+                            (self.root / keep["path"] / n).is_file()
+                            for n in pairs.values()
+                        ),
+                        "A kept file is missing",
+                    )
+                    if whole:
+                        self.move(a)
+                    else:
+                        self.move_files(a, sorted(pairs))
+                except (OSError, ValueError) as exc:
+                    problem = str(exc)
+                for r in planned:
+                    r["result"] = (
+                        f"failed: {problem}"
+                        if (self.root / r["file"]).exists()
+                        else "quarantined"
+                    )
+        finally:
+            self.write_log(log, rows)
+        moved = [r for r in rows if r["result"] == "quarantined"]
+        self.report = dict(
+            moved=len(moved),
+            size=sum(r["size_bytes"] for r in moved),
+            failed=sum(r["result"].startswith("failed") for r in rows),
+            left=sum(r["result"] == "left in place" for r in rows),
+            log=name,
+        )
+
     def act(self, key, action, index=0):
+        self.report = None
         with self.db:
+            if action == "cleanup":
+                return self.cleanup()
             if action == "restore":
                 return self.restore(key)
             if action == "reset":
@@ -399,6 +655,22 @@ class Library:
             keep = copies[index]
             others = [a for a in copies if a != keep]
             files = self.checked(keep)
+            if g["confidence"] == "Versions":
+                require(action == "quarantine", "Versions cannot be merged")
+                require(not keep["bad"], "Keep a copy without known errors")
+                kept = songs(own(keep, files))
+                plan = [
+                    (a, self.replaced(a, kept, self.checked(a))) for a in others
+                ]
+                for a, names in plan:
+                    self.checked(a, names is None)
+                for a, names in plan:
+                    self.checked(keep)
+                    if names is None:
+                        self.move(a)
+                    elif names:
+                        self.move_files(a, names)
+                return
             sources = [self.checked(a, action == "quarantine") for a in others]
             if action == "quarantine":
                 require(
